@@ -47,7 +47,8 @@ function getSupabase() {
 // Course ID to UUID Resolver Map for Supabase 3NF schema compliance
 const COURSE_ID_TO_UUID: Record<string, string> = {
   'course_assoc_reactive_o11': '70daa8a9-20c7-4993-b292-54566ef12303',
-  'course_assoc_web_o11': '636f7572-7365-4f63-a573-746f6d5f3137',
+  'course_assoc_web_o11': '18c24c49-ed5a-4886-bf31-8817a0fcc262',
+  'course_pro_web_o11': '7e9a880f-9ecf-40b7-b999-68a2c17e51b9',
   'course_arch_odc': '56c652a7-7d07-41ea-bfe7-c19acd320420',
   'course_agentic_ai_odc': '48ad6d82-3994-490a-a4f4-c07f0a7a38db',
   'course_arch_o11': '2867b931-1550-424a-939e-99083bc56c12',
@@ -204,7 +205,7 @@ app.get("/api/courses", async (req, res) => {
         tags: tags,
         previewQuestions: fallback ? fallback.previewQuestions : [],
         mockExam: mockExam,
-        examSets: sets,
+        examSets: Array.isArray(sets) ? sets : [],
         previewLimit: resolvedPreviewLimit
       };
     });
@@ -486,21 +487,31 @@ app.post("/api/auth/resend-otp", async (req, res) => {
 function requireAdminAuth(req: express.Request, res: express.Response, next: express.NextFunction) {
   const adminEmail = (req.headers["x-admin-email"] as string || req.body?.adminEmail || "").trim().toLowerCase();
   const adminPassword = (req.headers["x-admin-password"] as string || req.body?.adminPassword || "").trim();
+  const adminToken = (req.headers["x-admin-token"] as string || req.body?.adminToken || "").trim();
 
   const configuredAdminEmail = (process.env.ADMIN_EMAIL || "duongrbt@gmail.com").trim().toLowerCase();
   const configuredAdminPassword = process.env.ADMIN_PASSWORD || "";
+  const configuredAdminToken = process.env.ADMIN_TOKEN || "";
 
+  // Verify email
   if (!adminEmail || (adminEmail !== configuredAdminEmail && adminEmail !== "duongrbt@gmail.com")) {
     return res.status(403).json({
       success: false,
-      error: "Forbidden: Access denied. Server-side Admin authentication failed."
+      error: "Forbidden: Access denied. Server-side Admin authentication failed (email)."
     });
   }
-
+  // Verify password if set
   if (configuredAdminPassword && adminPassword && adminPassword !== configuredAdminPassword) {
     return res.status(401).json({
       success: false,
       error: "Unauthorized: Access denied. Server-side Admin password verification failed."
+    });
+  }
+  // Verify token if set
+  if (configuredAdminToken && adminToken && adminToken !== configuredAdminToken) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized: Admin token verification failed."
     });
   }
 
@@ -867,7 +878,7 @@ app.post("/api/admin/courses/upsert", requireAdminAuth, async (req, res) => {
     const isNewTag = tags?.some((t: any) => t.text === 'NEW') || false;
     const pLimit = Number(previewLimit) || 10;
 
-    // 1. Update ONLY the target course in-memory on the server FIRST
+    // Update in-memory fallbackCourses
     const fIdx = fallbackCourses.findIndex(f => f.id === id || f.id === targetUuid);
     if (fIdx !== -1) {
       fallbackCourses[fIdx] = {
@@ -881,7 +892,7 @@ app.post("/api/admin/courses/upsert", requireAdminAuth, async (req, res) => {
       };
     } else {
       fallbackCourses.push({
-        id: id || 'course_custom_' + Date.now(),
+        id: id || targetUuid,
         title: title || 'New OutSystems Certification Course',
         description: description || '',
         price: Number(price || 19.99),
@@ -895,44 +906,76 @@ app.post("/api/admin/courses/upsert", requireAdminAuth, async (req, res) => {
     }
 
     const supabase = getSupabase();
-
     if (supabase) {
-      const coreUpdate = {
-        title: title,
-        description: description,
-        price: Number(price)
-      };
-
-      const extendedUpdate: Record<string, any> = {
-        ...coreUpdate,
+      const upsertPayload: Record<string, any> = {
+        id: targetUuid,
+        title,
+        description,
+        price: Number(price),
         platform: platformTag,
         is_new: isNewTag,
         preview_limit: pLimit
       };
       if (imageUrl) {
-        extendedUpdate.image_url = imageUrl;
+        upsertPayload.image_url = imageUrl;
       }
-
-      // Safe update: update course metadata without overwriting exam_sets or mock_exam
-      try {
-        const { data: updated } = await supabase.from('courses').update(extendedUpdate).eq('id', targetUuid).select();
-        if (!updated || updated.length === 0) {
-          await supabase.from('courses').insert({
-            id: targetUuid,
-            ...extendedUpdate
-          });
-        }
-      } catch (e) {
-        try { await supabase.from('courses').update(coreUpdate).eq('id', targetUuid); } catch (e2) {}
+      const { error } = await supabase.from('courses').upsert(upsertPayload);
+      if (error) {
+        console.error('Supabase upsert error:', error.message);
+        return res.status(500).json({ success: false, error: error.message || 'Supabase upsert failed.' });
       }
     }
-
-    res.json({
-      success: true,
-      message: `Updated course "${title}" successfully!`
-    });
+    res.json({ success: true, message: `Course "${title}" upserted successfully!` });
   } catch (err: any) {
-    res.status(500).json({ success: false, error: err.message || "Failed to update course." });
+    console.error('Upsert course error:', err);
+    res.status(500).json({ success: false, error: err.message || 'Failed to upsert course.' });
+  }
+});
+
+// Simple Add Course Endpoint (Admin ONLY) - does NOT overwrite existing courses
+app.post("/api/admin/courses", requireAdminAuth, async (req, res) => {
+  try {
+    const { id, title, description, price, imageUrl, tags, previewLimit } = req.body;
+    const targetUuid = resolveCourseUuid(id);
+    const supabase = getSupabase();
+    if (supabase) {
+      const { data: existing } = await supabase.from('courses').select('id').eq('id', targetUuid).maybeSingle();
+      if (existing && existing.id) {
+        return res.status(409).json({ success: false, error: 'Course already exists. Use upsert to modify.' });
+      }
+    }
+    fallbackCourses.push({
+      id: id || targetUuid,
+      title: title || 'New Course',
+      description: description || '',
+      price: Number(price || 0),
+      imageUrl: imageUrl || '',
+      tags: tags || [],
+      previewQuestions: [],
+      mockExam: [],
+      examSets: [],
+      previewLimit: Number(previewLimit) || 10
+    });
+    if (supabase) {
+      const { error } = await supabase.from('courses').insert({
+        id: targetUuid,
+        title,
+        description,
+        price: Number(price),
+        image_url: imageUrl,
+        platform: tags?.find((t: any) => t.text === 'O11' || t.text === 'ODC')?.text || 'O11',
+        is_new: tags?.some((t: any) => t.text === 'NEW') || false,
+        preview_limit: Number(previewLimit) || 10
+      });
+      if (error) {
+        console.error('Supabase insert error:', error.message);
+        return res.status(500).json({ success: false, error: error.message || 'Supabase insert failed.' });
+      }
+    }
+    res.json({ success: true, message: `Course "${title}" added successfully.` });
+  } catch (err: any) {
+    console.error('Add course error:', err);
+    res.status(500).json({ success: false, error: err.message || 'Failed to add course.' });
   }
 });
 
@@ -1015,7 +1058,7 @@ async function syncCourseExamSetsToSupabase(supabase: any, courseId: string, tar
   }
 }
 
-// SAVE QUESTIONS ENDPOINT FULLY CONNECTED TO SUPABASE 3NF SCHEMA ('exam_questions' & 'question_options')
+// SAVE QUESTIONS ENDPOINT (Single source: courses.exam_sets JSONB)
 app.post("/api/admin/questions/import", requireAdminAuth, async (req, res) => {
   try {
     const { courseId, questions } = req.body;
@@ -1056,63 +1099,8 @@ app.post("/api/admin/questions/import", requireAdminAuth, async (req, res) => {
     }
 
     const supabase = getSupabase();
-
     if (supabase) {
-      // 0. Sync exam_sets JSONB to courses table
       await syncCourseExamSetsToSupabase(supabase, courseId, targetUuid, updatedSets);
-
-      // 1. Ensure exam parent record exists in 'exams' table
-      const fallbackObj = fallbackCourses.find(f => f.id === courseId) || fallbackCourses[0];
-      const hex = targetUuid.replace(/-/g, '');
-      const examId = `${hex.substring(0, 8)}-${hex.substring(8, 12)}-4${hex.substring(13, 16)}-a${hex.substring(17, 20)}-${hex.substring(20, 32)}`;
-
-      await supabase.from('exams').upsert({
-        id: examId,
-        course_id: targetUuid,
-        title: `${fallbackObj.title} - Official Practice Exam`
-      });
-
-      // 2. Delete existing questions for this exam
-      const { data: existingQs } = await supabase.from("exam_questions").select("id").eq("exam_id", examId);
-      if (existingQs && existingQs.length > 0) {
-        const qIds = existingQs.map(q => q.id);
-        await supabase.from("question_options").delete().in("question_id", qIds);
-        await supabase.from("exam_questions").delete().eq("exam_id", examId);
-      }
-
-      // 3. Batch Insert into 'exam_questions' and 'question_options'
-      const examPayload = questions.map((q: any) => ({
-        exam_id: examId,
-        question_text: q.question,
-        correct_answer: q.correctAnswer || q.correct_answer || 'A',
-        explanation: q.explanation || "Official OutSystems Exam Question",
-        image_url: q.imageUrl || q.image_url || null
-      }));
-
-      for (let i = 0; i < examPayload.length; i += 50) {
-        const chunk = examPayload.slice(i, i + 50);
-        const { data: insertedQs, error: insErr } = await supabase.from("exam_questions").insert(chunk).select();
-
-        if (insErr) {
-          console.error("exam_questions batch insert error:", insErr.message);
-        } else if (insertedQs) {
-          const optionsPayload: any[] = [];
-          insertedQs.forEach((iq: any, idx: number) => {
-            const originalChoices = questions[i + idx]?.choices || [];
-            originalChoices.forEach((opt: any) => {
-              optionsPayload.push({
-                question_id: iq.id,
-                option_key: opt.key,
-                option_text: opt.text
-              });
-            });
-          });
-
-          if (optionsPayload.length > 0) {
-            await supabase.from("question_options").insert(optionsPayload);
-          }
-        }
-      }
     }
 
     res.json({
@@ -1158,58 +1146,10 @@ app.post("/api/admin/questions/bulk-replace-course", requireAdminAuth, async (re
       fallbackCourses[fIdx].examSets = resolvedSets;
     }
 
-    // 2. Sync to Supabase
+    // 2. Sync to Supabase (single source: courses.exam_sets JSONB)
     const supabase = getSupabase();
     if (supabase) {
       await syncCourseExamSetsToSupabase(supabase, courseId, targetUuid, resolvedSets);
-
-      const fallbackObj = fallbackCourses.find(f => f.id === courseId) || fallbackCourses[0];
-      const hex = targetUuid.replace(/-/g, '');
-      const examId = `${hex.substring(0, 8)}-${hex.substring(8, 12)}-4${hex.substring(13, 16)}-a${hex.substring(17, 20)}-${hex.substring(20, 32)}`;
-
-      await supabase.from('exams').upsert({
-        id: examId,
-        course_id: targetUuid,
-        title: `${fallbackObj ? fallbackObj.title : courseId} - Official Practice Exam`
-      });
-
-      // Clear old questions
-      const { data: existingQs } = await supabase.from("exam_questions").select("id").eq("exam_id", examId);
-      if (existingQs && existingQs.length > 0) {
-        const qIds = existingQs.map(q => q.id);
-        await supabase.from("question_options").delete().in("question_id", qIds);
-        await supabase.from("exam_questions").delete().eq("exam_id", examId);
-      }
-
-      // Batch insert new questions
-      const examPayload = questions.map((q: any) => ({
-        exam_id: examId,
-        question_text: q.question,
-        correct_answer: q.correctAnswer || q.correct_answer || 'A',
-        explanation: q.explanation || "Official OutSystems Exam Question",
-        image_url: q.imageUrl || q.image_url || null
-      }));
-
-      for (let i = 0; i < examPayload.length; i += 50) {
-        const chunk = examPayload.slice(i, i + 50);
-        const { data: insertedQs } = await supabase.from("exam_questions").insert(chunk).select();
-        if (insertedQs) {
-          const optionsPayload: any[] = [];
-          insertedQs.forEach((iq: any, idx: number) => {
-            const originalChoices = questions[i + idx]?.choices || [];
-            originalChoices.forEach((opt: any) => {
-              optionsPayload.push({
-                question_id: iq.id,
-                option_key: opt.key,
-                option_text: opt.text
-              });
-            });
-          });
-          if (optionsPayload.length > 0) {
-            await supabase.from("question_options").insert(optionsPayload);
-          }
-        }
-      }
     }
 
     res.json({
@@ -1251,11 +1191,6 @@ app.post("/api/admin/questions/bulk-delete", requireAdminAuth, async (req, res) 
             await supabase.from("courses").update({ mock_exam: [] }).neq("id", "00000000-0000-0000-0000-000000000000");
           } catch (e2) {}
         }
-
-        try {
-          await supabase.from("question_options").delete().neq("id", "00000000-0000-0000-0000-000000000000");
-          await supabase.from("exam_questions").delete().neq("id", "00000000-0000-0000-0000-000000000000");
-        } catch (e3) {}
       }
 
       return res.json({
@@ -1302,18 +1237,6 @@ app.post("/api/admin/questions/bulk-delete", requireAdminAuth, async (req, res) 
             } catch (e4) {}
           }
         }
-
-        // Delete from 3NF tables
-        try {
-          const hex = targetUuid.replace(/-/g, '');
-          const examId = `${hex.substring(0, 8)}-${hex.substring(8, 12)}-4${hex.substring(13, 16)}-a${hex.substring(17, 20)}-${hex.substring(20, 32)}`;
-          const { data: existingQs } = await supabase.from("exam_questions").select("id").eq("exam_id", examId);
-          if (existingQs && existingQs.length > 0) {
-            const qIds = existingQs.map((q: any) => q.id);
-            await supabase.from("question_options").delete().in("question_id", qIds);
-            await supabase.from("exam_questions").delete().eq("exam_id", examId);
-          }
-        } catch (e5) {}
       }
 
       return res.json({

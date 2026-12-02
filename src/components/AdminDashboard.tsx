@@ -1464,9 +1464,6 @@ export default function AdminDashboard({
       }
 
       onUpdateCourses(updatedCourses);
-      try {
-        localStorage.setItem('outsystems_courses_cache', JSON.stringify(updatedCourses));
-      } catch (e) {}
 
       setBulkDeleteSuccessMsg(`✅ ${data.message}`);
       setConfirmDeleteModal({ isOpen: false, title: '', description: '', mode: 'selected' });

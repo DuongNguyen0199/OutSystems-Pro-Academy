@@ -8,7 +8,6 @@ import AuthModal from './components/AuthModal';
 import ActivationCodeModal from './components/ActivationCodeModal';
 import UdemyMockExam from './components/UdemyMockExam';
 import AdminDashboard from './components/AdminDashboard';
-import { fallbackCourses } from './data_fallback';
 import { PREPOPULATED_COURSES_DATA } from './prepopulated_courses_data';
 import { Course, UserProfile } from './types';
 import { Search, Mail, AlertCircle, Sparkles, Copy, Check, Youtube, Gift, Ticket, BookOpen } from 'lucide-react';
@@ -56,19 +55,8 @@ function enrichCourseList(list: Course[]): Course[] {
 }
 
 export default function App() {
-  const [coursesList, setCoursesList] = useState<Course[]>(() => {
-    const cached = localStorage.getItem('outsystems_courses_cache');
-    if (cached) {
-      try {
-        const parsed = JSON.parse(cached);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
-        }
-      } catch (e) {}
-    }
-    return fallbackCourses;
-  });
-  const [dbSource, setDbSource] = useState<string>('local');
+  const [coursesList, setCoursesList] = useState<Course[]>([]);
+  const [dbSource, setDbSource] = useState<string>('supabase');
   const [searchQuery, setSearchQuery] = useState('');
   
   // User Authentication State
@@ -93,11 +81,16 @@ export default function App() {
   const [isAuthOpen, setIsAuthOpen] = useState(false);
   const [isAdminOpen, setIsAdminOpen] = useState(false);
   
-  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
   const [copied, setCopied] = useState(false);
 
-  // Load user session and dynamic courses on mount
+  // Load user session and fetch courses directly from Supabase API on mount
   useEffect(() => {
+    try {
+      localStorage.removeItem('outsystems_courses_cache');
+      localStorage.removeItem('outsystems_courses_cache_v2');
+    } catch (e) {}
+
     const savedUser = localStorage.getItem('outsystems_user');
     if (savedUser) {
       try {
@@ -111,20 +104,17 @@ export default function App() {
         return res.json();
       })
       .then((data) => {
-        if (data && data.data && Array.isArray(data.data) && data.data.length > 0) {
+        if (data && data.data && Array.isArray(data.data)) {
           // If database is connected, strictly respect data from database (no auto-injecting prepopulated dumps)
           const finalCourses = data.source === 'supabase' ? data.data : enrichCourseList(data.data);
           setCoursesList(finalCourses);
-          try {
-            localStorage.setItem('outsystems_courses_cache', JSON.stringify(finalCourses));
-          } catch (e) {}
         }
         if (data && data.source) {
           setDbSource(data.source);
         }
       })
       .catch((err) => {
-        console.error("Error loading courses via API, using fallback data:", err);
+        console.error("Error loading courses from API:", err);
       })
       .finally(() => {
         setIsLoading(false);
@@ -225,12 +215,14 @@ export default function App() {
             {/* Quick Stats Grid */}
             <div className="grid grid-cols-2 gap-3 w-full lg:w-auto shrink-0 font-sans">
               <div className="bg-slate-800/80 backdrop-blur-xs border border-slate-700/80 p-3.5 rounded-2xl text-center space-y-1">
-                <span className="font-display font-extrabold text-xl text-blue-400">{totalCoursesCount}</span>
+                <span className="font-display font-extrabold text-xl text-blue-400">
+                  {isLoading ? '...' : totalCoursesCount}
+                </span>
                 <p className="text-[11px] text-slate-400 font-semibold uppercase tracking-wider">Cert Courses</p>
               </div>
               <div className="bg-slate-800/80 backdrop-blur-xs border border-slate-700/80 p-3.5 rounded-2xl text-center space-y-1">
                 <span className="font-display font-extrabold text-xl text-emerald-400">
-                  {totalQuestionsCount > 0 ? `${totalQuestionsCount.toLocaleString()}+` : '0'}
+                  {isLoading ? '...' : (totalQuestionsCount > 0 ? `${totalQuestionsCount.toLocaleString()}+` : '0')}
                 </span>
                 <p className="text-[11px] text-slate-400 font-semibold uppercase tracking-wider">Exam Questions</p>
               </div>
@@ -298,7 +290,7 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 text-xs font-semibold text-slate-500">
-            <span>Showing {filteredCourses.length} Courses</span>
+            <span>{isLoading ? 'Loading courses from database...' : `Showing ${filteredCourses.length} Courses`}</span>
           </div>
         </div>
 
